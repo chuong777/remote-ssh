@@ -1,8 +1,7 @@
 #!/bin/bash
 # Usage: make-oneliners.sh [tailscale-auth-key] [max-hours, default 12]
 # Without a key it mints a one-off tagged key, valid 1 day, using the Tailscale
-# OAuth client in ~/.config/remote-ssh/oauth (CLIENT_ID=, CLIENT_SECRET=), or
-# else uses the key saved in ~/.config/remote-ssh/authkey.
+# OAuth client in ~/.config/remote-ssh/oauth (CLIENT_ID=, CLIENT_SECRET=).
 # Prints a paste-once command for Mac and for Windows. Each fetches the setup
 # script from GitHub at the last pushed commit (so later pushes can't change
 # what was sent) and passes it the auth key and ~/.ssh/id_ed25519.pub.
@@ -10,7 +9,7 @@
 set -euo pipefail
 dir=$(dirname "$0")
 key=${1:-}
-if [ -z "$key" ] && [ -f ~/.config/remote-ssh/oauth ]; then
+if [ -z "$key" ]; then
   . ~/.config/remote-ssh/oauth
   tok=$(curl -fsS https://api.tailscale.com/api/v2/oauth/token \
     -d "client_id=$CLIENT_ID" -d "client_secret=$CLIENT_SECRET" |
@@ -20,7 +19,6 @@ if [ -z "$key" ] && [ -f ~/.config/remote-ssh/oauth ]; then
     -d '{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":false,"preauthorized":true,"tags":["tag:remote-support"]}}},"expirySeconds":86400,"description":"remotessh"}' |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')
 fi
-key=${key:-$(cat ~/.config/remote-ssh/authkey)}
 hours=${2:-12}
 pub=$(cat ~/.ssh/id_ed25519.pub)
 sha=$(git -C "$dir" rev-parse '@{u}')
