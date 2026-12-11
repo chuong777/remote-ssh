@@ -1,5 +1,7 @@
 # Joins this PC to the tailnet and lets the holder of $PubKey in over SSH for
-# $Hours hours; then a scheduled task undoes it. Run in PowerShell as Administrator.
+# admin rights. The person running it chooses when that ends: when this window
+# closes, after $Hours hours, or never. A scheduled task does the undoing.
+# Run in PowerShell as Administrator.
 # Usage: setup-windows.ps1 <tailscale-auth-key> <ssh-public-key> [max-hours, default 12]
 param(
   [Parameter(Mandatory)][string]$AuthKey,
@@ -13,6 +15,13 @@ $tsWasInstalled  = Test-Path $ts
 $sshWasInstalled = (Get-WindowsCapability -Online -Name 'OpenSSH.Server*').State -eq 'Installed'
 $hadRule  = [bool](Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)
 $hadShell = [bool](Get-ItemProperty HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -ErrorAction SilentlyContinue)
+
+Write-Host "This gives remote admin access to this PC. When should it end?"
+Write-Host "  1) When I close this window (default)"
+Write-Host "  2) After $Hours hours (I can close this window)"
+Write-Host "  3) Never, until I remove it"
+$mode = Read-Host 'Choose 1-3 [1]'
+if ($mode -notin '2', '3') { $mode = '1' }
 
 # 1. Tailscale
 if (-not (Test-Path $ts)) {
@@ -70,19 +79,22 @@ Unregister-ScheduledTask -TaskName 'remote-ssh-cleanup' -Confirm:$false
 '@
   Set-Content "$dir\cleanup.ps1" ($state + $body)
   $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$dir\cleanup.ps1`""
-  $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours($Hours)
+  $when    = if ($mode -eq '3') { @{} } else { @{ Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours($Hours) } }
   $set     = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-  Register-ScheduledTask -TaskName 'remote-ssh-cleanup' -Action $action -Trigger $trigger -Settings $set `
+  Register-ScheduledTask -TaskName 'remote-ssh-cleanup' -Action $action @when -Settings $set `
     -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
 }
 
-# 5. Clean up as soon as this script ends: Enter or closing the window.
-# The watcher has its own hidden console, so closing this window does not kill it.
-Start-Process powershell.exe -WindowStyle Hidden `
-  -ArgumentList "-NoProfile -Command Wait-Process -Id $PID; Start-ScheduledTask remote-ssh-cleanup"
-
-$end = (Get-ScheduledTask remote-ssh-cleanup | Select-Object -ExpandProperty Triggers).StartBoundary
 Write-Host "Done. Send back: $env:USERNAME@$(& $ts ip -4)"
-Write-Host "Keep this window open while troubleshooting. Press Enter or close it to end access."
-Write-Host "(If it is never closed, access ends $end.)"
-Read-Host | Out-Null
+if ($mode -eq '1') {
+  # Clean up as soon as this script ends: Enter or closing the window.
+  # The watcher has its own hidden console, so closing this window does not kill it.
+  Start-Process powershell.exe -WindowStyle Hidden `
+    -ArgumentList "-NoProfile -Command Wait-Process -Id $PID; Start-ScheduledTask remote-ssh-cleanup"
+  Write-Host "Keep this window open while troubleshooting. Press Enter or close it to end access."
+  Write-Host "(If it is never closed, access ends after $Hours hours.)"
+  Read-Host | Out-Null
+} else {
+  if ($mode -eq '2') { Write-Host "Access ends after $Hours hours. You can close this window." }
+  Write-Host 'To end access sooner, run as Administrator: Start-ScheduledTask remote-ssh-cleanup'
+}

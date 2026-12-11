@@ -1,6 +1,7 @@
 #!/bin/bash
 # Joins this Mac to the tailnet and lets the holder of PUBKEY in over SSH with
-# passwordless sudo, for HOURS hours; then a LaunchDaemon undoes it.
+# passwordless sudo. The person running it chooses when that ends: when this
+# window closes, after HOURS hours, or never. A LaunchDaemon does the undoing.
 # Usage: setup-mac.sh <tailscale-auth-key> <ssh-public-key> [max-hours, default 12]
 set -euo pipefail
 AUTHKEY=${1:?usage: setup-mac.sh <tailscale-auth-key> <ssh-public-key> [max-hours]}
@@ -9,6 +10,14 @@ HOURS=${3:-12}
 D='/Library/Application Support/remote-ssh'
 ssh_was_on=0; nc -z localhost 22 2>/dev/null && ssh_was_on=1
 ts_was_installed=0; { command -v tailscale || [ -d /Applications/Tailscale.app ]; } >/dev/null && ts_was_installed=1
+
+echo "This gives remote admin access to this Mac. When should it end?"
+echo "  1) When I close this window (default)"
+echo "  2) After $HOURS hours (I can close this window)"
+echo "  3) Never, until I remove it"
+read -rp "Choose 1-3 [1]: " mode </dev/tty || true
+case ${mode:-} in 2|3) ;; *) mode=1 ;; esac
+if [ "$mode" = 3 ]; then expires=9999999999; else expires=$(( $(date +%s) + HOURS * 3600 )); fi
 
 # 1. Tailscale
 if command -v brew >/dev/null; then
@@ -44,7 +53,7 @@ sudo visudo -cf /etc/sudoers.d/remote-ssh >/dev/null || { sudo rm -f /etc/sudoer
 if [ ! -e "$D/state" ]; then
   sudo mkdir -p "$D"
   sudo tee "$D/state" >/dev/null <<EOF
-EXPIRES=$(( $(date +%s) + HOURS * 3600 ))
+EXPIRES=$expires
 KEYS='$HOME/.ssh/authorized_keys'
 PUBKEY='$PUBKEY'
 SSH_WAS_ON=$ssh_was_on
@@ -93,12 +102,16 @@ EOF
   sudo launchctl bootstrap system /Library/LaunchDaemons/com.remote-ssh.cleanup.plist
 fi
 
-# 6. Clean up as soon as this script ends: Enter, Ctrl+C or closing the window
-me=$$
-nohup bash -c "while kill -0 $me 2>/dev/null; do sleep 2; done
-  sudo touch '$D/now'; sudo launchctl kickstart system/com.remote-ssh.cleanup" >/dev/null 2>&1 &
-
 echo "Done. Send back: $(whoami)@$($TS ip -4 | head -1)"
-echo "Keep this window open while troubleshooting. Press Enter or close it to end access."
-echo "(If it is never closed, access ends $(date -r "$(sudo sed -n 's/^EXPIRES=//p' "$D/state")").)"
-read -r _ </dev/tty || true
+case $mode in
+  1) # Clean up as soon as this script ends: Enter, Ctrl+C or closing the window
+     me=$$
+     nohup bash -c "while kill -0 $me 2>/dev/null; do sleep 2; done
+       sudo touch '$D/now'; sudo launchctl kickstart system/com.remote-ssh.cleanup" >/dev/null 2>&1 &
+     echo "Keep this window open while troubleshooting. Press Enter or close it to end access."
+     echo "(If it is never closed, access ends after $HOURS hours.)"
+     read -r _ </dev/tty || true ;;
+  *) [ "$mode" = 2 ] && echo "Access ends after $HOURS hours. You can close this window."
+     echo "To end access sooner, run:"
+     echo "  sudo touch '$D/now'; sudo launchctl kickstart system/com.remote-ssh.cleanup" ;;
+esac
