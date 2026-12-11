@@ -30,7 +30,12 @@ if (-not (Test-Path $ts)) {
   Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest-$arch.msi" -OutFile $msi -UseBasicParsing
   Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
 }
-foreach ($i in 1..20) { & $ts up --authkey=$AuthKey --unattended; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 3 }
+# The tag lets the tailnet policy stop this PC from reaching the helper's other devices.
+foreach ($i in 1..20) {
+  & $ts up --authkey=$AuthKey --unattended --advertise-tags=tag:remote-support
+  if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 3
+}
+if ($LASTEXITCODE) { throw 'Tailscale sign-in failed.' }
 
 # 2. OpenSSH server, PowerShell as its shell
 if (-not $sshWasInstalled) { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null }
@@ -43,23 +48,35 @@ if (-not $hadRule) {
     -Protocol TCP -LocalPort 22 -Direction Inbound -Action Allow | Out-Null
 }
 
-# 3. Key (admin accounts read this file, not ~\.ssh\authorized_keys); their SSH sessions run elevated
+# 3. Key, forced through a wrapper that logs every command to ~\remote-ssh-commands.log.
+# Admin accounts read this key file, not ~\.ssh\authorized_keys; their SSH sessions run elevated.
+New-Item -ItemType Directory -Force $dir | Out-Null
+Set-Content "$dir\log-cmd.ps1" @'
+# Forced command for the helper's SSH key: logs each command, then runs it.
+$cmd = $env:SSH_ORIGINAL_COMMAND
+$line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $(if ($cmd) { $cmd } else { '(interactive shell)' })
+Add-Content "$env:USERPROFILE\remote-ssh-commands.log" $line -ErrorAction SilentlyContinue
+if (-not $cmd) { & powershell.exe -NoLogo; exit $LASTEXITCODE }
+if ($cmd -match 'sftp-server') { & "$env:SystemRoot\System32\OpenSSH\sftp-server.exe"; exit $LASTEXITCODE }
+& powershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd)))
+exit $LASTEXITCODE
+'@
+$keyLine = "command=`"powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dir\log-cmd.ps1`" $PubKey"
 $keyFile = "$env:ProgramData\ssh\administrators_authorized_keys"
-if (-not ((Test-Path $keyFile) -and (Select-String -Path $keyFile -SimpleMatch $PubKey -Quiet))) {
-  Add-Content $keyFile $PubKey
+if (-not ((Test-Path $keyFile) -and (Select-String -Path $keyFile -SimpleMatch $keyLine -Quiet))) {
+  Add-Content $keyFile $keyLine
 }
 icacls $keyFile /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
 
 # 4. Self-cleanup after $Hours, as SYSTEM. A rerun keeps the first expiry and first state.
 # To trigger early: Start-ScheduledTask remote-ssh-cleanup
 if (-not (Test-Path "$dir\cleanup.ps1")) {
-  New-Item -ItemType Directory -Force $dir | Out-Null
-  $state = "`$PubKey = '$PubKey'; `$SshWasInstalled = `$$sshWasInstalled; `$HadRule = `$$hadRule; `$HadShell = `$$hadShell; `$TsWasInstalled = `$$tsWasInstalled`n"
+  $state = "`$KeyLine = '$keyLine'; `$SshWasInstalled = `$$sshWasInstalled; `$HadRule = `$$hadRule; `$HadShell = `$$hadShell; `$TsWasInstalled = `$$tsWasInstalled`n"
   $body = @'
 Start-Transcript -Append "$env:ProgramData\remote-ssh-cleanup.log"
 $keyFile = "$env:ProgramData\ssh\administrators_authorized_keys"
 if (Test-Path $keyFile) {
-  $rest = @(Get-Content $keyFile | Where-Object { $_ -ne $PubKey })
+  $rest = @(Get-Content $keyFile | Where-Object { $_ -ne $KeyLine })
   if ($rest.Count) { Set-Content $keyFile $rest } else { Remove-Item $keyFile }
 }
 if (-not $SshWasInstalled) { Stop-Service sshd -Force -ErrorAction SilentlyContinue; Set-Service sshd -StartupType Disabled }
@@ -93,8 +110,17 @@ if ($mode -eq '1') {
     -ArgumentList "-NoProfile -Command Wait-Process -Id $PID; Start-ScheduledTask remote-ssh-cleanup"
   Write-Host "Keep this window open while troubleshooting. Press Enter or close it to end access."
   Write-Host "(If it is never closed, access ends after $Hours hours.)"
-  Read-Host | Out-Null
+  $log = "$env:USERPROFILE\remote-ssh-commands.log"
+  if (-not (Test-Path $log)) { New-Item $log | Out-Null }
+  Write-Host "Commands run on this PC appear below and in ${log}:"
+  $seen = @(Get-Content $log).Count
+  while (-not ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter')) {
+    $lines = @(Get-Content $log)
+    if ($lines.Count -gt $seen) { $lines[$seen..($lines.Count - 1)] | ForEach-Object { Write-Host $_ }; $seen = $lines.Count }
+    Start-Sleep -Milliseconds 500
+  }
 } else {
   if ($mode -eq '2') { Write-Host "Access ends after $Hours hours. You can close this window." }
+  Write-Host "Commands run on this PC are logged to $env:USERPROFILE\remote-ssh-commands.log."
   Write-Host 'To end access sooner, run as Administrator: Start-ScheduledTask remote-ssh-cleanup'
 }

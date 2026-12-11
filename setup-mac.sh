@@ -33,16 +33,34 @@ else
   echo ">>> If macOS asks to allow the Tailscale VPN configuration, click Allow."
   TS=/Applications/Tailscale.app/Contents/MacOS/Tailscale; UP="$TS up"; ts_kind=app
 fi
-for _ in $(seq 40); do $UP --authkey="$AUTHKEY" && break; sleep 3; done
+# The tag lets the tailnet policy stop this Mac from reaching the helper's other devices.
+ok=0
+for _ in $(seq 40); do $UP --authkey="$AUTHKEY" --advertise-tags=tag:remote-support && { ok=1; break; }; sleep 3; done
+[ "$ok" = 1 ] || { echo "Tailscale sign-in failed."; exit 1; }
 
 # 2. Remote Login (SSH server)
 sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
 nc -z localhost 22 || { echo "Turn on System Settings > General > Sharing > Remote Login, then rerun."; exit 1; }
 
-# 3. Key
+# 3. Key, forced through a wrapper that logs every command to ~/remote-ssh-commands.log
+# (not the Desktop: macOS blocks SSH sessions from it)
+sudo mkdir -p "$D"
+sudo tee "$D/log-cmd.sh" >/dev/null <<'EOF'
+#!/bin/bash
+# Forced command for the helper's SSH key: logs each command, then runs it.
+cmd=${SSH_ORIGINAL_COMMAND:-}
+printf '%s  %s\n' "$(date '+%F %T')" "${cmd:-(interactive shell)}" >> ~/remote-ssh-commands.log 2>/dev/null
+case $cmd in
+  '') exec "$SHELL" -l ;;
+  *sftp-server*|internal-sftp) exec /usr/libexec/sftp-server ;;
+  *) exec "$SHELL" -c "$cmd" ;;
+esac
+EOF
+sudo chmod 755 "$D/log-cmd.sh"
+KEYLINE="command=\"'$D/log-cmd.sh'\" $PUBKEY"
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
 touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
-grep -qxF "$PUBKEY" ~/.ssh/authorized_keys || echo "$PUBKEY" >> ~/.ssh/authorized_keys
+grep -qxF "$KEYLINE" ~/.ssh/authorized_keys || echo "$KEYLINE" >> ~/.ssh/authorized_keys
 
 # 4. Passwordless sudo, so commands over SSH can run as admin
 echo "$(whoami) ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/remote-ssh >/dev/null
@@ -51,11 +69,10 @@ sudo visudo -cf /etc/sudoers.d/remote-ssh >/dev/null || { sudo rm -f /etc/sudoer
 
 # 5. Self-cleanup after HOURS. A rerun keeps the first expiry and first state.
 if [ ! -e "$D/state" ]; then
-  sudo mkdir -p "$D"
   sudo tee "$D/state" >/dev/null <<EOF
 EXPIRES=$expires
 KEYS='$HOME/.ssh/authorized_keys'
-PUBKEY='$PUBKEY'
+$(printf 'KEYLINE=%q' "$KEYLINE")
 SSH_WAS_ON=$ssh_was_on
 TS_WAS_INSTALLED=$ts_was_installed
 TS_KIND=$ts_kind
@@ -71,7 +88,7 @@ D='/Library/Application Support/remote-ssh'
 [ -e "$D/now" ] || [ "$(date +%s)" -ge "$EXPIRES" ] || exit 0
 exec >>/var/log/remote-ssh-cleanup.log 2>&1
 date
-if [ -f "$KEYS" ]; then grep -vxF "$PUBKEY" "$KEYS" > "$KEYS.tmp"; cat "$KEYS.tmp" > "$KEYS"; rm -f "$KEYS.tmp"; fi
+if [ -f "$KEYS" ]; then grep -vxF "$KEYLINE" "$KEYS" > "$KEYS.tmp"; cat "$KEYS.tmp" > "$KEYS"; rm -f "$KEYS.tmp"; fi
 rm -f /etc/sudoers.d/remote-ssh
 [ "$SSH_WAS_ON" = 1 ] || launchctl unload -w /System/Library/LaunchDaemons/ssh.plist
 for ts in /opt/homebrew/bin/tailscale /usr/local/bin/tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
@@ -110,8 +127,13 @@ case $mode in
        sudo touch '$D/now'; sudo launchctl kickstart system/com.remote-ssh.cleanup" >/dev/null 2>&1 &
      echo "Keep this window open while troubleshooting. Press Enter or close it to end access."
      echo "(If it is never closed, access ends after $HOURS hours.)"
-     read -r _ </dev/tty || true ;;
+     echo "Commands run on this Mac appear below and in ~/remote-ssh-commands.log:"
+     touch ~/remote-ssh-commands.log
+     tail -n0 -f ~/remote-ssh-commands.log & tailpid=$!
+     read -r _ </dev/tty || true
+     kill "$tailpid" 2>/dev/null ;;
   *) [ "$mode" = 2 ] && echo "Access ends after $HOURS hours. You can close this window."
+     echo "Commands run on this Mac are logged to ~/remote-ssh-commands.log."
      echo "To end access sooner, run:"
      echo "  sudo touch '$D/now'; sudo launchctl kickstart system/com.remote-ssh.cleanup" ;;
 esac
