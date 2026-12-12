@@ -1,4 +1,4 @@
-# remote-ssh
+# remote-support
 
 Temporary admin SSH access to a Mac or Windows PC over Tailscale, for remote troubleshooting.
 

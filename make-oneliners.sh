@@ -22,7 +22,7 @@ fi
 hours=${2:-12}
 pub=$(cat ~/.ssh/id_ed25519.pub)
 sha=$(git -C "$dir" rev-parse '@{u}')
-base="https://raw.githubusercontent.com/chuong777/remote-ssh/$sha"
+base="https://raw.githubusercontent.com/chuong777/remote-support/$sha"
 
 echo "Mac (Terminal):"
 echo "bash -c \"\$(curl -fsSL $base/setup-mac.sh)\" setup $key '$pub' $hours"
