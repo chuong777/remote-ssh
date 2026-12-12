@@ -1,6 +1,11 @@
 # remote-support
 
-Temporary admin SSH access to a Mac or Windows PC over Tailscale, for remote troubleshooting.
+Remote troubleshooting of a Mac or Windows PC over Tailscale, two ways:
+
+- **SSH support** (`setup-mac.sh`, `setup-windows.ps1`): temporary admin SSH access for the helper.
+- **RustDesk support** (`rustdesk-mac.sh`, `rustdesk-windows.ps1`): screen sharing through the helper's own RustDesk server.
+
+## SSH support
 
 The person being helped pastes one command. It:
 
@@ -14,6 +19,18 @@ The person being helped pastes one command. It:
 
 When access ends, everything it changed is undone (the log is kept): the key, the `sudo` rule, the SSH server if it was off before, and the Tailscale sign-in. If the script installed Tailscale, cleanup also stops it from starting again.
 
+## RustDesk support
+
+The person being helped pastes one command. It:
+
+1. Joins the helper's tailnet the same way, tagged `tag:remote-support`.
+2. Installs the official RustDesk from its GitHub release (on Windows, with its background service).
+3. Points RustDesk at the helper's server and prints the RustDesk ID to send back.
+
+On a Mac the person still has to allow RustDesk's background service and turn it on under Screen Recording and Accessibility; the script opens those settings. Each connection is approved by the person (Accept, or the one-time password). Nothing is cleaned up afterwards: RustDesk and Tailscale stay installed.
+
+The server runs `hbbs -k _` and `hbbr -k _` on a host tagged `tag:rustdesk-server`, with no public ports; clients reach it only over Tailscale.
+
 ## Tailnet policy (once)
 
 Without this, a remote machine on your tailnet can reach all your other devices. In the [access controls](https://login.tailscale.com/admin/acls), add:
@@ -24,15 +41,22 @@ Without this, a remote machine on your tailnet can reach all your other devices.
 
 and in the allow-all rule (under `grants` or `acls`), change `"src": ["*"]` to `"src": ["autogroup:member"]`. Your own devices can still reach everything, including remote machines; tagged remote machines can accept connections but can't start any. Until the tag is defined, the setup script stops at the Tailscale step.
 
+For RustDesk support, also add `"tag:rustdesk-server": ["autogroup:admin"]` to `tagOwners` and this grant, so remote machines can reach the RustDesk server's ports and nothing else:
+
+```json
+{"src": ["tag:remote-support"], "dst": ["tag:rustdesk-server"], "ip": ["tcp:21115-21117", "udp:21116"]},
+```
+
 ## Helper
 
 ```bash
-./make-oneliners.sh tskey-auth-… [max-hours]
+./make-oneliners.sh ssh [max-hours]   # SSH support
+./make-oneliners.sh rustdesk           # RustDesk support
 ```
 
-Make the key at https://login.tailscale.com/admin/settings/keys (one-off, short expiry). The printed commands contain it, so send them privately.
+Each run mints a one-off Tailscale key (tagged, valid 1 day) through a Tailscale OAuth client allowed only to create `tag:remote-support` keys, saved in `~/.config/remote-ssh/oauth` (`CLIENT_ID=`, `CLIENT_SECRET=`). The RustDesk server's address and key come from `~/.config/remote-ssh/rustdesk` (`RD_HOST=`, `RD_KEY=`). The printed commands contain the Tailscale key, so send them privately.
 
-## Ending access early, or removing permanent access
+## Ending SSH access early, or removing permanent access
 
 - Mac: `sudo touch "/Library/Application Support/remote-ssh/now"; sudo launchctl kickstart system/com.remote-ssh.cleanup`
 - Windows: `Start-ScheduledTask remote-ssh-cleanup`
